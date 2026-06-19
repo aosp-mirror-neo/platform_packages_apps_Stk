@@ -16,7 +16,7 @@
 
 <resources xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2">
-    <string name="app_name" msgid="3369897473091780760">"SIM ଟୁଲକିଟ"</string>
+    <string name="app_name" msgid="3369897473091780760">"SIM Toolkit"</string>
     <string name="menu_end_session" msgid="9087134977926181033">"ସେସନ୍‍ ସମାପ୍ତ କରନ୍ତୁ"</string>
     <string name="help" msgid="1290449694178547017">"ସହାୟତା"</string>
     <string name="menu_back" msgid="7136697148453089659">"ପଛକୁ"</string>
