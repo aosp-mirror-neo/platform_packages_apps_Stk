@@ -12,7 +12,7 @@ android_app {
         "com.google.android.material_material",
         "androidx.legacy_legacy-support-core-utils",
     ],
-    srcs: ["**/*.java"],
+    srcs: ["src/**/*.java"],
     platform_apis: true,
     certificate: "platform",
 }
