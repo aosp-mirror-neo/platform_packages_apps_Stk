@@ -22,18 +22,25 @@ import static org.robolectric.Shadows.shadowOf;
 
 import android.app.Activity;
 import android.content.Context;
-import android.telephony.TelephonyManager;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Message;
-import java.lang.reflect.Field;
+import android.platform.test.annotations.DisableFlags;
+import android.platform.test.annotations.EnableFlags;
+import android.platform.test.flag.junit.SetFlagsRule;
+import android.telephony.TelephonyManager;
 
 import com.android.internal.telephony.cat.AppInterface;
 import com.android.internal.telephony.cat.CatCmdMessage;
+import com.android.internal.telephony.cat.CatCmdMessage.SetupEventListSettings;
 import com.android.internal.telephony.cat.Menu;
+import com.android.internal.telephony.flags.Flags;
+import com.android.internal.telephony.uicc.IccRefreshResponse;
 
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.Mock;
@@ -50,6 +57,8 @@ import org.robolectric.android.controller.ServiceController;
  */
 @RunWith(RobolectricTestRunner.class)
 public class StkAppServiceTest {
+
+    @Rule public final SetFlagsRule mSetFlagsRule = new SetFlagsRule();
 
     @Mock private TelephonyManager mMockTelephonyManager;
     @Mock private AppInterface mMockCatService0;
@@ -256,29 +265,26 @@ public class StkAppServiceTest {
 
     /** Verifies multi-SIM dynamic configuration change updates active modem contexts. */
     @Test
-    public void testHandleMultiSimConfigChanged_updatesModemCount() throws Exception {
+    @EnableFlags(Flags.FLAG_CLEAN_UP_STK_SETUP_EVENTS)
+    public void testHandleMultiSimConfigChanged_updatesModemCount() {
         // Initially, we have 2 modems (set up in setUp())
         Assert.assertNotNull("Slot 0 context must exist initially", mService.getStkContext(0));
         Assert.assertNotNull("Slot 1 context must exist initially", mService.getStkContext(1));
 
+        StkAppService.StkContext context1 = mService.getStkContext(1);
+        CatCmdMessage mockCmd = mock(CatCmdMessage.class);
+        SetupEventListSettings settings = mockCmd.new SetupEventListSettings();
+        settings.eventList = new int[] {5 /* USER_ACTIVITY_EVENT */};
+        context1.mSetupEventListSettings = settings;
+        context1.mCurrentSetupEventCmd = mockCmd;
+
         // Mock telephony manager to return 1 modem now
         when(mMockTelephonyManager.getActiveModemCount()).thenReturn(1);
 
-        // Get mServiceHandler via reflection
-        Field handlerField = StkAppService.class.getDeclaredField("mServiceHandler");
-        handlerField.setAccessible(true);
-        Handler handler = (Handler) handlerField.get(mService);
-
-        // Get EVENT_MULTI_SIM_CONFIG_CHANGED value via reflection
-        Field eventField = StkAppService.class.getDeclaredField("EVENT_MULTI_SIM_CONFIG_CHANGED");
-        eventField.setAccessible(true);
-        int eventId = eventField.getInt(null);
-
-        // Send message to handler
-        Message msg = handler.obtainMessage(eventId);
+        Handler handler = mService.getServiceHandlerForTest();
+        Message msg = handler.obtainMessage(StkAppService.EVENT_MULTI_SIM_CONFIG_CHANGED);
         handler.sendMessage(msg);
 
-        // Idle the service looper to process the message
         if (mService.mServiceLooper != null) {
             shadowOf(mService.mServiceLooper).idle();
         }
@@ -286,5 +292,266 @@ public class StkAppServiceTest {
         // Verify that Slot 1 context is now null (removed) and Slot 0 still exists
         Assert.assertNotNull("Slot 0 context must still exist", mService.getStkContext(0));
         Assert.assertNull("Slot 1 context must be cleaned up", mService.getStkContext(1));
+    }
+
+    /**
+     * Verifies that when flag is disabled, multi-SIM reduction cleans up context without throwing.
+     */
+    @Test
+    @DisableFlags(Flags.FLAG_CLEAN_UP_STK_SETUP_EVENTS)
+    public void testHandleMultiSimConfigChanged_flagDisabled_updatesModemCount() {
+        Assert.assertNotNull("Slot 0 context must exist initially", mService.getStkContext(0));
+        Assert.assertNotNull("Slot 1 context must exist initially", mService.getStkContext(1));
+
+        when(mMockTelephonyManager.getActiveModemCount()).thenReturn(1);
+
+        Handler handler = mService.getServiceHandlerForTest();
+        Message msg = handler.obtainMessage(StkAppService.EVENT_MULTI_SIM_CONFIG_CHANGED);
+        handler.sendMessage(msg);
+
+        if (mService.mServiceLooper != null) {
+            shadowOf(mService.mServiceLooper).idle();
+        }
+
+        Assert.assertNotNull("Slot 0 context must still exist", mService.getStkContext(0));
+        Assert.assertNull("Slot 1 context must be cleaned up", mService.getStkContext(1));
+    }
+
+    /**
+     * Verifies that when card is absent, setup event list settings and command are cleared.
+     */
+    @Test
+    @EnableFlags(Flags.FLAG_CLEAN_UP_STK_SETUP_EVENTS)
+    public void testHandleCardStatusChange_cardAbsent_clearsSetupEventSettings() {
+        StkAppService.StkContext context = mService.getStkContext(0);
+        CatCmdMessage mockCmd = mock(CatCmdMessage.class);
+        SetupEventListSettings settings = mockCmd.new SetupEventListSettings();
+        settings.eventList = new int[] {5 /* USER_ACTIVITY_EVENT */};
+
+        context.mSetupEventListSettings = settings;
+        context.mCurrentSetupEventCmd = mockCmd;
+
+        Handler handler = mService.getServiceHandlerForTest();
+
+        Bundle args = new Bundle();
+        args.putBoolean(AppInterface.CARD_STATUS, false);
+
+        Message msg = handler.obtainMessage(StkAppService.OP_CARD_STATUS_CHANGED, 0, 0, args);
+        handler.sendMessage(msg);
+
+        if (mService.mServiceLooper != null) {
+            shadowOf(mService.mServiceLooper).idle();
+        }
+
+        Assert.assertNull("mSetupEventListSettings must be cleared on card absent",
+                context.mSetupEventListSettings);
+        Assert.assertNull("mCurrentSetupEventCmd must be cleared on card absent",
+                context.mCurrentSetupEventCmd);
+    }
+
+    /**
+     * Verifies that when flag is disabled, setup event list settings are preserved on card absent.
+     */
+    @Test
+    @DisableFlags(Flags.FLAG_CLEAN_UP_STK_SETUP_EVENTS)
+    public void testHandleCardStatusChange_cardAbsent_flagDisabled_retainsSetupEventSettings() {
+        StkAppService.StkContext context = mService.getStkContext(0);
+        CatCmdMessage mockCmd = mock(CatCmdMessage.class);
+        SetupEventListSettings settings = mockCmd.new SetupEventListSettings();
+        settings.eventList = new int[] {5 /* USER_ACTIVITY_EVENT */};
+
+        context.mSetupEventListSettings = settings;
+        context.mCurrentSetupEventCmd = mockCmd;
+
+        Handler handler = mService.getServiceHandlerForTest();
+
+        Bundle args = new Bundle();
+        args.putBoolean(AppInterface.CARD_STATUS, false);
+
+        Message msg = handler.obtainMessage(StkAppService.OP_CARD_STATUS_CHANGED, 0, 0, args);
+        handler.sendMessage(msg);
+
+        if (mService.mServiceLooper != null) {
+            shadowOf(mService.mServiceLooper).idle();
+        }
+
+        Assert.assertNotNull("mSetupEventListSettings must be retained when flag disabled",
+                context.mSetupEventListSettings);
+        Assert.assertNotNull("mCurrentSetupEventCmd must be retained when flag disabled",
+                context.mCurrentSetupEventCmd);
+    }
+
+    /**
+     * Verifies that when ICC refresh is INIT or RESET, setup event list settings are cleared.
+     */
+    @Test
+    @EnableFlags(Flags.FLAG_CLEAN_UP_STK_SETUP_EVENTS)
+    public void testHandleCardStatusChange_iccRefreshInit_clearsSetupEventSettings() {
+        StkAppService.StkContext context = mService.getStkContext(0);
+        CatCmdMessage mockCmd = mock(CatCmdMessage.class);
+        SetupEventListSettings settings = mockCmd.new SetupEventListSettings();
+        settings.eventList = new int[] {5 /* USER_ACTIVITY_EVENT */};
+
+        context.mSetupEventListSettings = settings;
+        context.mCurrentSetupEventCmd = mockCmd;
+
+        Handler handler = mService.getServiceHandlerForTest();
+
+        Bundle args = new Bundle();
+        args.putBoolean(AppInterface.CARD_STATUS, true);
+        args.putInt(AppInterface.REFRESH_RESULT, IccRefreshResponse.REFRESH_RESULT_INIT);
+
+        Message msg = handler.obtainMessage(StkAppService.OP_CARD_STATUS_CHANGED, 0, 0, args);
+        handler.sendMessage(msg);
+
+        if (mService.mServiceLooper != null) {
+            shadowOf(mService.mServiceLooper).idle();
+        }
+
+        Assert.assertNull("mSetupEventListSettings must be cleared on ICC refresh INIT",
+                context.mSetupEventListSettings);
+        Assert.assertNull("mCurrentSetupEventCmd must be cleared on ICC refresh INIT",
+                context.mCurrentSetupEventCmd);
+    }
+
+    /**
+     * Verifies that when flag is disabled, setup event list settings are preserved on INIT refresh.
+     */
+    @Test
+    @DisableFlags(Flags.FLAG_CLEAN_UP_STK_SETUP_EVENTS)
+    public void testHandleCardStatusChange_iccRefreshInit_flagDisabled_retainsSetupEventSettings() {
+        StkAppService.StkContext context = mService.getStkContext(0);
+        CatCmdMessage mockCmd = mock(CatCmdMessage.class);
+        SetupEventListSettings settings = mockCmd.new SetupEventListSettings();
+        settings.eventList = new int[] {5 /* USER_ACTIVITY_EVENT */};
+
+        context.mSetupEventListSettings = settings;
+        context.mCurrentSetupEventCmd = mockCmd;
+
+        Handler handler = mService.getServiceHandlerForTest();
+
+        Bundle args = new Bundle();
+        args.putBoolean(AppInterface.CARD_STATUS, true);
+        args.putInt(AppInterface.REFRESH_RESULT, IccRefreshResponse.REFRESH_RESULT_INIT);
+
+        Message msg = handler.obtainMessage(StkAppService.OP_CARD_STATUS_CHANGED, 0, 0, args);
+        handler.sendMessage(msg);
+
+        if (mService.mServiceLooper != null) {
+            shadowOf(mService.mServiceLooper).idle();
+        }
+
+        Assert.assertNotNull("mSetupEventListSettings must be retained when flag disabled",
+                context.mSetupEventListSettings);
+        Assert.assertNotNull("mCurrentSetupEventCmd must be retained when flag disabled",
+                context.mCurrentSetupEventCmd);
+    }
+
+    /**
+     * Verifies that when ICC refresh is RESET, setup event list settings are cleared.
+     */
+    @Test
+    @EnableFlags(Flags.FLAG_CLEAN_UP_STK_SETUP_EVENTS)
+    public void testHandleCardStatusChange_iccRefreshReset_clearsSetupEventSettings() {
+        StkAppService.StkContext context = mService.getStkContext(0);
+        CatCmdMessage mockCmd = mock(CatCmdMessage.class);
+        SetupEventListSettings settings = mockCmd.new SetupEventListSettings();
+        settings.eventList = new int[] {5 /* USER_ACTIVITY_EVENT */};
+
+        context.mSetupEventListSettings = settings;
+        context.mCurrentSetupEventCmd = mockCmd;
+
+        Handler handler = mService.getServiceHandlerForTest();
+
+        Bundle args = new Bundle();
+        args.putBoolean(AppInterface.CARD_STATUS, true);
+        args.putInt(AppInterface.REFRESH_RESULT, IccRefreshResponse.REFRESH_RESULT_RESET);
+
+        Message msg = handler.obtainMessage(StkAppService.OP_CARD_STATUS_CHANGED, 0, 0, args);
+        handler.sendMessage(msg);
+
+        if (mService.mServiceLooper != null) {
+            shadowOf(mService.mServiceLooper).idle();
+        }
+
+        Assert.assertNull("mSetupEventListSettings must be cleared on ICC refresh RESET",
+                context.mSetupEventListSettings);
+        Assert.assertNull("mCurrentSetupEventCmd must be cleared on ICC refresh RESET",
+                context.mCurrentSetupEventCmd);
+    }
+
+    /**
+     * Verifies that when ICC refresh is FILE_UPDATE, setup event list settings are preserved.
+     */
+    @Test
+    @EnableFlags(Flags.FLAG_CLEAN_UP_STK_SETUP_EVENTS)
+    public void testHandleCardStatusChange_iccRefreshFileUpdate_retainsSetupEventSettings() {
+        StkAppService.StkContext context = mService.getStkContext(0);
+        CatCmdMessage mockCmd = mock(CatCmdMessage.class);
+        SetupEventListSettings settings = mockCmd.new SetupEventListSettings();
+        settings.eventList = new int[] {5 /* USER_ACTIVITY_EVENT */};
+
+        context.mSetupEventListSettings = settings;
+        context.mCurrentSetupEventCmd = mockCmd;
+
+        Handler handler = mService.getServiceHandlerForTest();
+
+        Bundle args = new Bundle();
+        args.putBoolean(AppInterface.CARD_STATUS, true);
+        args.putInt(AppInterface.REFRESH_RESULT, IccRefreshResponse.REFRESH_RESULT_FILE_UPDATE);
+
+        Message msg = handler.obtainMessage(StkAppService.OP_CARD_STATUS_CHANGED, 0, 0, args);
+        handler.sendMessage(msg);
+
+        if (mService.mServiceLooper != null) {
+            shadowOf(mService.mServiceLooper).idle();
+        }
+
+        Assert.assertNotNull("mSetupEventListSettings must be retained on file update",
+                context.mSetupEventListSettings);
+        Assert.assertNotNull("mCurrentSetupEventCmd must be retained on file update",
+                context.mCurrentSetupEventCmd);
+        Assert.assertSame(settings, context.mSetupEventListSettings);
+    }
+
+    /**
+     * Verifies multi-SIM isolation: unregistering an event on slot 0 retains registration
+     * if slot 1 continues to require the event.
+     */
+    @Test
+    @EnableFlags(Flags.FLAG_CLEAN_UP_STK_SETUP_EVENTS)
+    public void testHandleCardStatusChange_multiSim_retainsEventForOtherSlot() {
+        StkAppService.StkContext context0 = mService.getStkContext(0);
+        StkAppService.StkContext context1 = mService.getStkContext(1);
+
+        CatCmdMessage mockCmd0 = mock(CatCmdMessage.class);
+        SetupEventListSettings settings0 = mockCmd0.new SetupEventListSettings();
+        settings0.eventList = new int[] {5 /* USER_ACTIVITY_EVENT */};
+        context0.mSetupEventListSettings = settings0;
+        context0.mCurrentSetupEventCmd = mockCmd0;
+
+        CatCmdMessage mockCmd1 = mock(CatCmdMessage.class);
+        SetupEventListSettings settings1 = mockCmd1.new SetupEventListSettings();
+        settings1.eventList = new int[] {5 /* USER_ACTIVITY_EVENT */};
+        context1.mSetupEventListSettings = settings1;
+        context1.mCurrentSetupEventCmd = mockCmd1;
+
+        Handler handler = mService.getServiceHandlerForTest();
+
+        Bundle args = new Bundle();
+        args.putBoolean(AppInterface.CARD_STATUS, false);
+
+        Message msg = handler.obtainMessage(StkAppService.OP_CARD_STATUS_CHANGED, 0, 0, args);
+        handler.sendMessage(msg);
+
+        if (mService.mServiceLooper != null) {
+            shadowOf(mService.mServiceLooper).idle();
+        }
+
+        Assert.assertNull("Slot 0 setup events must be cleared on card absent",
+                context0.mSetupEventListSettings);
+        Assert.assertNotNull("Slot 1 setup events must remain registered",
+                context1.mSetupEventListSettings);
+        Assert.assertSame(settings1, context1.mSetupEventListSettings);
     }
 }
