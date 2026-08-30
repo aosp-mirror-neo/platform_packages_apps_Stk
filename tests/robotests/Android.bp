@@ -14,6 +14,8 @@ android_robolectric_test {
         "androidx.test.rules",
         "mockito-robolectric-prebuilt",
         "truth",
+        "telephony_flags_core_java_lib",
+        "flag-junit",
     ],
     libs: [
         "telephony-common",

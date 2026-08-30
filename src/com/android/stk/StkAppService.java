@@ -23,6 +23,9 @@ import static com.android.internal.telephony.cat.CatCmdMessage.SetupEventListCon
 import static com.android.internal.telephony.cat.CatCmdMessage.SetupEventListConstants
         .USER_ACTIVITY_EVENT;
 
+import com.android.internal.annotations.VisibleForTesting;
+import com.android.internal.telephony.flags.Flags;
+
 import android.app.Activity;
 import android.app.ActivityManager;
 import android.app.ActivityManager.RunningTaskInfo;
@@ -108,7 +111,8 @@ public class StkAppService extends Service implements Runnable {
     private static final int LOOPER_WAIT_SLEEP_MS = 20;
 
     // members
-    protected class StkContext {
+    @VisibleForTesting
+    public class StkContext {
         protected CatCmdMessage mMainCmd = null;
         protected CatCmdMessage mCurrentCmd = null;
         protected CatCmdMessage mCurrentMenuCmd = null;
@@ -131,9 +135,11 @@ public class StkAppService extends Service implements Runnable {
         private Activity mDialogInstance = null;
         private Activity mImmediateDialogInstance = null;
         private int mSlotId = 0;
-        private SetupEventListSettings mSetupEventListSettings = null;
+        @VisibleForTesting
+        public SetupEventListSettings mSetupEventListSettings = null;
         protected volatile boolean mDisplayTextDlgIsVisible = false;
-        private CatCmdMessage mCurrentSetupEventCmd = null;
+        @VisibleForTesting
+        public CatCmdMessage mCurrentSetupEventCmd = null;
         private CatCmdMessage mIdleModeTextCmd = null;
         private boolean mIdleModeTextVisible = false;
         // Determines whether the current session was initiated by user operation.
@@ -241,7 +247,8 @@ public class StkAppService extends Service implements Runnable {
     private static final int OP_USER_ACTIVITY = 20;
 
     // Message id that multi-SIM config has changed (ss <-> ds).
-    private static final int EVENT_MULTI_SIM_CONFIG_CHANGED = 21;
+    @VisibleForTesting
+    static final int EVENT_MULTI_SIM_CONFIG_CHANGED = 21;
 
     // Response ids
     static final int RES_ID_MENU_SELECTION = 11;
@@ -568,6 +575,12 @@ public class StkAppService extends Service implements Runnable {
         }
     }
 
+    @VisibleForTesting
+    Handler getServiceHandlerForTest() {
+        waitForLooper();
+        return mServiceHandler;
+    }
+
     private void waitForLooper() {
         int retries = 0;
         while (mServiceHandler == null && retries < MAX_LOOPER_WAIT_RETRIES) {
@@ -761,6 +774,11 @@ public class StkAppService extends Service implements Runnable {
                 CatLog.d(LOG_TAG, "CARD is ABSENT");
                 // Uninstall STKAPP, Clear Idle text, Stop StkAppService
                 cancelIdleText(slotId);
+                if (Flags.cleanUpStkSetupEvents()) {
+                    // Unregister active event listeners and clear setup event settings
+                    // when SIM card is absent to prevent stale dispatches.
+                    cancelSetupEvents(slotId);
+                }
                 mStkContext[slotId].mCurrentMenu = null;
                 mStkContext[slotId].mMainCmd = null;
                 mStkService[slotId] = null;
@@ -786,6 +804,10 @@ public class StkAppService extends Service implements Runnable {
                     (state.refreshResult == IccRefreshResponse.REFRESH_RESULT_RESET)) {
                     // Clear Idle Text
                     cancelIdleText(slotId);
+                    if (Flags.cleanUpStkSetupEvents()) {
+                        // Unregister and clear setup events on INIT/RESET per 3GPP TS 31.111.
+                        cancelSetupEvents(slotId);
+                    }
                 }
             }
         }
@@ -804,6 +826,11 @@ public class StkAppService extends Service implements Runnable {
 
         for (int i = mSimCount; i < oldSimCount; i++) {
             CatLog.d(LOG_TAG, "slotId: " + i);
+            if (Flags.cleanUpStkSetupEvents()) {
+                // Cancel active notifications and unregister setup events on removed slots.
+                cancelIdleText(i);
+                cancelSetupEvents(i);
+            }
             if (mStkService[i] != null) {
                 mStkService[i].dispose();
                 mStkService[i] = null;
@@ -1760,6 +1787,21 @@ public class StkAppService extends Service implements Runnable {
         return getNotificationId(slotId) + (notificationType * mSimCount);
     }
 
+    private void cancelSetupEvents(int slotId) {
+        if (mStkContext == null || slotId < 0 || slotId >= mStkContext.length
+                || mStkContext[slotId] == null) {
+            return;
+        }
+        SetupEventListSettings settings = mStkContext[slotId].mSetupEventListSettings;
+        if (settings != null && settings.eventList != null) {
+            for (int event : settings.eventList) {
+                unregisterEvent(event, slotId);
+            }
+        }
+        mStkContext[slotId].mSetupEventListSettings = null;
+        mStkContext[slotId].mCurrentSetupEventCmd = null;
+    }
+
     private void replaceEventList(int slotId) {
         if (mStkContext[slotId].mSetupEventListSettings != null) {
             for (int current : mStkContext[slotId].mSetupEventListSettings.eventList) {
@@ -1790,7 +1832,8 @@ public class StkAppService extends Service implements Runnable {
     private void unregisterEvent(int event, int slotId) {
         for (int slot = 0; slot < mSimCount; slot++) {
             if (slot != slotId) {
-                if (mStkContext[slot].mSetupEventListSettings != null) {
+                if (mStkContext[slot] != null
+                        && mStkContext[slot].mSetupEventListSettings != null) {
                     if (findEvent(event, mStkContext[slot].mSetupEventListSettings.eventList)) {
                         // The specified event shall never be canceled
                         // if there is any other SIM card which requests the event.
